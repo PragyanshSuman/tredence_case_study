@@ -1,218 +1,167 @@
-# 🧠✂️ Self-Pruning Neural Network
+# Self-Pruning Neural Network 🧠✂️
 
-> **87.7% test accuracy on CIFAR-10 — with 79.1% of all weights pruned.**
-> That's a **4.8× model compression** at the cost of just **2% accuracy.**
-> The network learned to prune itself. No post-training step. No manual intervention.
+Most people prune a neural network *after* it's trained. I wanted to know — what if the network figured out *during* training which of its own weights were useless, and removed them itself?
 
----
+That's exactly what this does.
 
-## The Core Idea — In One Sentence
-
-Instead of deciding *after* training which weights to remove, this network **learns during training** which of its own connections are unnecessary — and eliminates them automatically.
+**Result: 87.7% accuracy on CIFAR-10 with 79% of all weights pruned. A 4.8× lighter model at the cost of just 2% accuracy.**
 
 ---
 
-## How It Works
+## The Idea
 
-Every weight in every dense layer is paired with a learnable **gate score** parameter of the same shape. During the forward pass:
+Every weight in every dense layer gets a paired **gate** — a learnable scalar that multiplies the weight's output. If the gate goes to zero, that weight effectively doesn't exist anymore.
 
+```python
+gates         = sigmoid(gate_scores)      # soft, differentiable during training
+pruned_weight = weight × gates            # zero gate = zero contribution
+output        = pruned_weight @ x + bias  # standard linear op
 ```
-gates         = sigmoid(gate_scores)          # always in (0, 1)
-pruned_weight = weight × gates                # element-wise mask
-output        = pruned_weight @ input + bias  # standard linear op
-```
 
-During **training**, gates are soft (differentiable sigmoid) — gradients flow freely.
-At **inference**, gates are snapped to hard binary: `gate ≥ 0.5 → 1 (keep), else 0 (prune)`.
-
-The reported sparsity is therefore the **true deployment sparsity** — not an approximation.
+At inference, gates are snapped to hard binary (`≥ 0.5 → 1, else → 0`). So the sparsity you see is the real deployment sparsity — not a soft approximation.
 
 ---
 
-## Why L1 on Sigmoid Gates Drives Sparsity
+## Why This Actually Works
 
-The total loss has three terms:
+**The loss function has three parts:**
 
 ```
-Total Loss = CrossEntropy  +  λ × SparsityLoss  +  β × EntropyLoss
+Total Loss = Cross-Entropy  +  λ × SparsityLoss  +  β × EntropyLoss
 ```
 
-| Term | Formula | Effect |
-|---|---|---|
-| `SparsityLoss` | `mean(sigmoid(gate_scores))` | Constant gradient of **−λ** on every gate, regardless of current value → drives gates to **exactly zero** (true L1 property) |
-| `EntropyLoss` | `mean(−g·log g − (1−g)·log(1−g))` | Penalises gates stuck at 0.5 (uncertain) → pushes gates toward crisp **0 or 1** |
+**SparsityLoss** is the mean of all gate values. Minimising it creates a *constant* gradient of `−λ` pushing every gate toward zero — regardless of how small the gate already is. This is the key L1 property. An L2 penalty would give a gradient that vanishes near zero, leaving gates at small-but-not-zero values. L1 gets them to *exactly* zero.
 
-> **Why L1 and not L2?**
-> L2 penalty gives a gradient proportional to the gate value — near zero, the gradient vanishes and weights get *small* but never *exactly zero*. L1 gives a **constant** gradient at every value, so it keeps pushing until the gate hits zero. This is what creates true sparsity.
+**EntropyLoss** penalises gates sitting near 0.5 (maximum uncertainty) and rewards gates that commit to 0 or 1. This forces a crisp bimodal distribution — which ensures what the network prunes during training stays pruned at inference.
 
-### λ Warm-Up Schedule
-
-Aggressive pruning early in training can irreversibly destroy important connections before the model has learned what's useful. To prevent this:
-
-- **Epochs 0–5 (warmup):** λ = 0. The network learns to classify freely.
-- **Epochs 5–15 (ramp):** λ rises linearly from 0 to target.
-- **Epochs 15–60 (stable):** λ = target. Steady sparsity pressure.
-
-This decouples learning representations from learning sparsity — a key design decision.
+**The warm-up schedule** keeps λ at zero for the first 5 epochs and ramps it linearly over the next 10. The network learns to classify first, then learns to be sparse. Without this, early aggressive pruning destroys important connections before the network knows what's important.
 
 ---
 
 ## Architecture
 
 ```
-Input: CIFAR-10 image (3 × 32 × 32)
+CIFAR-10 image (3×32×32)
 │
-├── Conv Block 1: Conv2d(3→64) → BN → ReLU → Conv2d(64→64) → BN → ReLU → MaxPool  → (64, 16, 16)
-├── Conv Block 2: Conv2d(64→128) → BN → ReLU → Conv2d(128→128) → BN → ReLU → MaxPool → (128, 8, 8)
-├── Conv Block 3: Conv2d(128→256) → BN → ReLU → MaxPool                               → (256, 4, 4)
+├── Conv Block 1 → (64, 16, 16)
+├── Conv Block 2 → (128, 8, 8)
+├── Conv Block 3 → (256, 4, 4)
 │
 ├── Flatten → 4,096
 │
-├── ✂️  PrunableLinear(4096 → 1024)  [4,194,304 gates]
-├──     ReLU → Dropout(0.4)
-├── ✂️  PrunableLinear(1024 → 512)   [524,288 gates]
-├──     ReLU → Dropout(0.3)
-└── ✂️  PrunableLinear(512 → 10)     [5,120 gates]
+├── ✂️ PrunableLinear(4096 → 1024)   ← 4.2M gates here
+├── ✂️ PrunableLinear(1024 → 512)    ← 524K gates here
+└── ✂️ PrunableLinear(512 → 10)      ← 5K gates here
 
-Total learnable gates: 4,723,712
+Total gates: 4,723,712
 ```
 
-> Convolutions handle spatial feature extraction. Pruning is applied only to the dense classifier — where unstructured weight removal yields the most compression without structural constraints.
+Convolutions are kept fixed — pruning targets only the dense classifier, where compression matters most.
 
 ---
 
 ## Results
 
-All runs: 60 epochs, Adam optimizer, cosine LR annealing, seed = 42 (fully reproducible).
+60 epochs per run · Adam + cosine LR · seed = 42 (fully reproducible)
 
-| λ (Lambda) | Test Accuracy | Hard Sparsity | Active Parameters | Compression |
-|:----------:|:-------------:|:-------------:|:-----------------:|:-----------:|
-| `1e-05` | **89.6%** | 16.7% | 3,933,238 / 4,723,712 | 1.2× |
-| `1e-04` | **89.3%** | 15.8% | 3,976,511 / 4,723,712 | 1.2× |
-| `1e-03` | **87.7%** | **79.1%** | **986,837 / 4,723,712** | **4.8×** |
+| λ | Test Accuracy | Weights Pruned | Active Params | Compression |
+|:---:|:---:|:---:|:---:|:---:|
+| 1e-05 | 89.6% | 16.7% | 3.93M / 4.72M | 1.2× |
+| 1e-04 | 89.3% | 15.8% | 3.98M / 4.72M | 1.2× |
+| **1e-03** | **87.7%** | **79.1%** | **987K / 4.72M** | **4.8×** |
 
-**Key takeaway:** At `λ=1e-03`, the network pruned **3.7 million weights** and kept fewer than 1 million active — while retaining **87.7% test accuracy**. A 2% accuracy cost for a 4.8× reduction in active parameters.
+At `λ=1e-03`: the network pruned 3.7 million weights and still classified 9 out of 10 CIFAR-10 images correctly.
 
 ---
 
-## Output Plots
+## Plots
 
-### 1 · Sparsity vs Accuracy Tradeoff
+### Sparsity vs. Accuracy — The Tradeoff
 
 ![Sparsity vs Accuracy Tradeoff](outputs/sparsity_accuracy_tradeoff.png)
 
-**What this shows:** Each point is a trained model. Moving right = more weights pruned. Moving down = lower accuracy.
-The `λ=1e-03` point in the bottom-right is the key result: **79% sparsity, 87.7% accuracy** — the network has successfully learned to be sparse without collapsing.
-The `λ=1e-05` and `λ=1e-04` points overlap (both ~16% sparsity) — at low λ, the sparsity pressure is not strong enough to dominate the task loss, and the network retains most of its weights.
+The λ=1e-03 point in the bottom-right is the key result. Low-λ runs barely prune (16%) — the task loss wins. High-λ forces real compression while accuracy holds reasonably well. This is the tradeoff the λ sweep is designed to expose.
 
 ---
 
-### 2 · Training Curves (Accuracy & Sparsity over Epochs)
+### Training Curves — How It Evolves Over 60 Epochs
 
 ![Training Curves](outputs/training_curves.png)
 
-**What this shows:** Two things are happening simultaneously during `λ=1e-03` training:
-- **Accuracy** rises through the warmup phase, dips slightly as sparsity pressure kicks in (epochs 5–15), then recovers as the network adapts to operating with fewer weights.
-- **Sparsity** is low until the LR enters its cosine tail (~epoch 50), then **collapses dramatically** — rising from 31.8% at epoch 50 to **79.9% at epoch 55**. As the learning rate drops to near-zero, the task gradient weakens and the constant sparsity gradient takes over, driving gates below threshold.
-
-> This late-stage collapse is the system working as designed: the network first learns *what* to represent, then aggressively prunes what it no longer needs.
+The most interesting thing here is the sparsity curve for λ=1e-03. It sits around 25–30% for most of training, then **jumps to nearly 80% in the final 5 epochs**. As the learning rate hits its cosine minimum, the task gradient nearly disappears — and the constant sparsity gradient takes over. The network had learned what mattered; it just needed the LR to quiet down before it committed to removing the rest.
 
 ---
 
-### 3 · Gate Value Distribution (Best Model: λ=1e-03)
+### Gate Distribution — Proof the Mechanism Works
 
 ![Gate Distribution](outputs/gate_distribution.png)
 
-**What this shows — and why it matters:**
-A successful self-pruning model should show a **bimodal gate distribution**:
-- A large spike at **0** → pruned weights (gate forced to zero by L1 + entropy pressure)
-- A cluster near **1** → surviving weights (gate committed to "keep")
-- Minimal mass near **0.5** → the entropy bonus actively penalises uncertainty
-
-The spike at 0 is the direct visual proof that the L1 mechanism works. If gates merely shrank (L2 behaviour), you'd see a smooth continuous distribution — not this bimodal shape.
+A bimodal distribution — a spike at 0 and a cluster near 1 — means the gates have committed. "Prune this" or "keep this." No ambiguity. If L2 regularisation had been used instead, you'd see a smooth distribution of small values, not this shape. The spike at 0 is the direct visual proof that L1 on sigmoid gates drives true sparsity.
 
 ---
 
 ## Quickstart
 
 ```bash
-git clone https://github.com/your-username/self-pruning-nn
-cd self-pruning-nn
+git clone https://github.com/PragyanshSuman/tredence_case_study
+cd tredence_case_study
 pip install -r requirements.txt
 
-# Full sweep — 3 lambdas × 60 epochs (GPU recommended)
+# Full run — reproduces the results above
 python self_pruning_nn.py
 
-# Smoke test — 2 epochs to verify pipeline
+# Quick check — 2 epochs to verify everything runs
 python self_pruning_nn.py --dry-run
 
 # Custom sweep
-python self_pruning_nn.py --lambdas 1e-6 1e-5 1e-4 1e-3 --epochs 80
+python self_pruning_nn.py --lambdas 1e-4 1e-3 1e-2 --epochs 80
 ```
 
-**Device auto-detection:** `cuda → mps → cpu`. No flags needed.
+GPU is auto-detected (`cuda → mps → cpu`). No flags needed.
 
 ---
 
-## CLI Reference
+## CLI Options
 
-| Flag | Default | Description |
+| Flag | Default | What it does |
 |---|---|---|
-| `--lambdas` | `1e-5 1e-4 1e-3` | Space-separated λ values to sweep |
-| `--beta` | `0.01` | Entropy regularisation weight |
-| `--epochs` | `60` | Training epochs per lambda |
+| `--lambdas` | `1e-5 1e-4 1e-3` | λ values to sweep |
+| `--beta` | `0.01` | Entropy loss weight |
+| `--epochs` | `60` | Epochs per run |
 | `--warmup` | `5` | Epochs before sparsity loss activates |
-| `--ramp` | `10` | Epochs to linearly ramp λ: 0 → target |
-| `--lr` | `1e-3` | Peak learning rate (cosine-annealed) |
+| `--ramp` | `10` | Epochs to ramp λ from 0 to target |
+| `--lr` | `1e-3` | Peak learning rate |
 | `--batch` | `128` | Batch size |
-| `--seed` | `42` | Global random seed — fully reproducible |
+| `--seed` | `42` | Random seed |
 | `--device` | `auto` | `auto` / `cpu` / `cuda` / `mps` |
 | `--dry-run` | — | 2-epoch smoke test |
 
 ---
 
-## Design Decisions
+## A Few Design Choices Worth Mentioning
 
-| Decision | Rationale |
-|---|---|
-| **Mean not sum for SparsityLoss** | Scale-invariant — adding layers or changing widths doesn't require re-tuning λ |
-| **Entropy bonus (β)** | Prevents gates from staying at 0.5; forces crisp bimodal distribution at inference |
-| **Hard gates only at eval** | Training uses soft sigmoid (differentiable); inference uses step function (true sparsity) |
-| **Warmup + ramp** | Separates "learn to classify" from "learn to be sparse" — avoids irreversible early pruning |
-| **cosine LR annealing** | Decoupled from λ schedule; independently tunable |
-| **Label smoothing (ε=0.05)** | Prevents overconfidence; improves generalisation on CIFAR-10 |
-| **Gradient clipping (max norm=1)** | Stabilises training when gate gradients spike during λ ramp-up |
+**Mean, not sum, for SparsityLoss** — makes λ scale-invariant. Changing layer widths doesn't require re-tuning λ since the loss always represents the average gate activation across the network.
+
+**Hard gates only at eval** — soft sigmoid during training keeps gradients flowing. Snapping to binary at eval gives you the real deployment sparsity number, not an optimistic approximation.
+
+**Gradient clipping (max norm = 1)** — gate gradients can spike during the ramp phase. Clipping keeps training stable without needing careful per-parameter tuning.
 
 ---
 
-## Repository Structure
+## Files
 
 ```
-self-pruning-nn/
-├── self_pruning_nn.py          # Full implementation (single file, well-commented)
-├── requirements.txt            # torch, torchvision, matplotlib, numpy
-├── outputs/
-│   ├── REPORT.md               # Auto-generated results report
-│   ├── gate_distribution.png   # Bimodal gate histogram
-│   ├── training_curves.png     # Accuracy & sparsity over epochs
-│   └── sparsity_accuracy_tradeoff.png
-└── README.md
+├── self_pruning_nn.py       # Everything in one file, well-commented
+├── requirements.txt
+├── README.md
+└── outputs/
+    ├── REPORT.md
+    ├── gate_distribution.png
+    ├── training_curves.png
+    └── sparsity_accuracy_tradeoff.png
 ```
 
 ---
 
-## Requirements
-
-```
-torch>=2.1.0
-torchvision>=0.16.0
-matplotlib>=3.7.0
-numpy>=1.24.0
-```
-
-CIFAR-10 is downloaded automatically on first run into `./data/`.
-
----
-
-*Built as a case study for Tredence Analytics — AI Engineering Internship 2025.*
-*Seed 42 is fixed. Every number in this README is reproducible.*
+*Built for the Tredence Analytics AI Engineering Internship — 2025 Cohort.*
+*seed=42 is fixed. Every number above is reproducible.*
